@@ -129,6 +129,99 @@ function cleanOldUnpackFolders() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Updates put in without PowerShell or any other script: security programs (Norton…) treat
+// a hidden PowerShell that swaps program files as an attack, stop it and delete the files
+// it was writing — which left people without the app. Instead the NEW version's own program
+// finishes the job (see installUpdate):
+//  - portable: the new ABS-DA-Portable .exe, downloaded next to the old one, is started with
+//    --finish-update (finishPortableUpdate, below);
+//  - folder: the new copy's program, run as plain Node, with update-apply.js.
+// The old version is never removed before the new one is in place and complete, and if
+// anything fails the old one is started again. Each step goes to abs-da-data\update-log.txt.
+// ---------------------------------------------------------------------------
+const ofs = require("original-fs");   // (sees an .asar as the plain file it is)
+const updateDir = () => path.join(app.getPath("userData"), "update");
+const updateLogFile = () => path.join(app.getPath("userData"), "update-log.txt");
+const updateLog = (text) => { try { fs.appendFileSync(updateLogFile(), `${new Date().toISOString()} ${text}\n`); } catch {} };
+const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const pidAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } };
+// A program that still runs keeps its .exe open: it can't be opened for writing.
+const fileFree = (file) => { try { fs.closeSync(fs.openSync(file, "r+")); return true; } catch (e) { return e.code === "ENOENT"; } };
+// Busy files (a virus scan, a program closing) get a few more tries.
+function retrySync(what, tries = 30) {
+  for (let i = 0; ; i++) {
+    try { return what(); } catch (e) {
+      if (i >= tries || !["EBUSY", "EPERM", "EACCES"].includes(e.code)) throw e;
+      sleepSync(1000);
+    }
+  }
+}
+function sha256File(file) {
+  const hash = require("crypto").createHash("sha256");
+  const fd = fs.openSync(file, "r");
+  try {
+    const buf = Buffer.alloc(1 << 20);
+    for (let n; (n = fs.readSync(fd, buf, 0, buf.length, null)) > 0;) hash.update(buf.subarray(0, n));
+  } finally { fs.closeSync(fd); }
+  return hash.digest("hex");
+}
+const startedAs = process.env.PORTABLE_EXECUTABLE_FILE || "";   // (finishPortableUpdate changes the variable)
+let portableUpdateJob = null;
+
+// Portable update, last step. The old version downloaded this .exe next to itself as
+// ".abs-da-update.exe" and started it with --finish-update, then closed. This copy waits
+// here for the old one to be gone, then puts a complete copy of itself in its place: written
+// next to it as ".abs-da-new.exe", checked against the published SHA-256, then swapped in
+// with one rename that replaces the old file (so there is never a moment without a working
+// .exe). Then it simply goes on starting as the app. (It can't move its own .exe: the
+// portable's launcher keeps that file open while the app runs. The leftover
+// .abs-da-update.exe is removed on the next start.) Returns "done", "failed" (the old version
+// was started again where possible: quit) or null (no update to finish: start as usual).
+function finishPortableUpdate() {
+  if (!process.argv.includes("--finish-update") || !startedAs || dataFolderProblem) return null;
+  const jobFile = path.join(updateDir(), "portable.json");
+  let job = null;
+  try { job = JSON.parse(fs.readFileSync(jobFile, "utf8")); } catch {}
+  if (!job || String(job.update).toLowerCase() !== startedAs.toLowerCase()) return null;   // (not for this copy)
+  const marker = path.join(updateDir(), "updating");
+  try { fs.writeFileSync(marker, String(process.pid)); } catch {}   // the old version waits for this sign of life
+  const temp = path.join(path.dirname(job.final), ".abs-da-new.exe");
+  let result = "failed", startOld = false;
+  try {
+    updateLog(`portable: ${app.getVersion()} started, waiting for ${job.from} to close`);
+    // (the old .exe stays open until its launcher has ended, a moment after the app itself)
+    for (let i = 0; i < 240 && (!fileFree(job.old) || (job.pids || []).some(pidAlive)); i++) sleepSync(500);
+    startOld = fs.existsSync(job.old) && !(job.pids || []).some(pidAlive);   // (still running: it needs no start)
+    if (!fileFree(job.old)) throw new Error(`${path.basename(job.old)} is still running or in use; nothing was changed`);
+    retrySync(() => fs.copyFileSync(startedAs, temp));
+    if (job.sha256 && sha256File(temp) !== job.sha256) throw new Error("the copy of the new version is damaged; nothing was changed");
+    retrySync(() => fs.renameSync(temp, job.final));   // (replaces the old .exe in one step)
+    updateLog(`portable: ${path.basename(job.final)} is now version ${app.getVersion()}`);
+    result = "done";
+    process.env.PORTABLE_EXECUTABLE_FILE = job.final;   // what the app counts as "its .exe" from here on
+    portableUpdateJob = job;
+    // The default versioned name ("ABS-DA-Portable-2.3.2.exe") became the plain one: the old file goes.
+    if (job.old.toLowerCase() !== job.final.toLowerCase()) {
+      try { retrySync(() => fs.unlinkSync(job.old), 10); updateLog(`portable: removed ${path.basename(job.old)}`); } catch {}
+    }
+  } catch (e) {
+    updateLog("portable: update failed: " + ((e && e.message) || e));
+    try { fs.unlinkSync(temp); } catch {}
+  }
+  try { fs.unlinkSync(jobFile); } catch {}
+  try { fs.unlinkSync(marker); } catch {}
+  if (result === "failed" && startOld) {
+    try {
+      const child = require("child_process").spawn(job.old, [], { detached: true, stdio: "ignore", cwd: path.dirname(job.old) });
+      child.on("error", () => {});
+      child.unref();
+      updateLog(child.pid ? `portable: started ${path.basename(job.old)} (${job.from}) again` : `portable: couldn't start ${path.basename(job.old)}`);
+    } catch (e) { updateLog(`portable: couldn't start ${path.basename(job.old)}: ${(e && e.message) || e}`); }
+  }
+  return result;
+}
+
 // App → Use hardware acceleration (off = the cure for drawing glitches with some
 // graphics drivers). Must be decided before the app is ready, so read it here.
 try {
@@ -140,7 +233,9 @@ try {
 // "ABS Desktop App.exe --quit" quits the open one for real, like the tray's Quit (a TV front end closing it:
 // with "Keep running in tray when closed" its ✕ only hides the app); with none open it just ends.
 const quitOnly = process.argv.includes("--quit");
-const gotLock = app.requestSingleInstanceLock();
+// (a portable update is finished first: the old version still holds the lock until it's gone)
+const portableUpdate = finishPortableUpdate();
+const gotLock = portableUpdate !== "failed" && app.requestSingleInstanceLock();
 if (!gotLock || quitOnly) app.quit();
 
 // A fixed Windows app ID: groups the app's notifications/taskbar correctly, and is the
@@ -2132,13 +2227,14 @@ function createDesktopShortcut() {
 // A taskbar / Start pin made from the .exe itself (Explorer → Pin to taskbar) has no app ID,
 // so Windows shows the pin and the open window as two separate buttons. Give our own pins
 // the app's ID (only shortcuts that point at this app's .exe are touched) — at start-up,
-// before the window opens — and tell Windows to re-read them, so the taskbar picks it up
-// right away instead of after the next sign-in.
+// before the window opens. Electron's shell.writeShortcutLink tells Windows itself that the
+// shortcut changed (SHChangeNotify "update item", the same as Explorer's Properties window
+// does), so the taskbar picks it up right away instead of after the next sign-in. (Older
+// versions sent that again from a hidden PowerShell; no scripts any more, see updateDir.)
 function fixPinnedShortcuts() {
   if (!app.isPackaged) return;
   const exe = appExe().toLowerCase();
   const base = path.join(app.getPath("appData"), "Microsoft", "Internet Explorer", "Quick Launch", "User Pinned");
-  const changed = [];
   for (const sub of ["TaskBar", "StartMenu"]) {
     let names = [];
     try { names = fs.readdirSync(path.join(base, sub)).filter((n) => n.toLowerCase().endsWith(".lnk")); } catch { continue; }
@@ -2146,21 +2242,10 @@ function fixPinnedShortcuts() {
       const lnk = path.join(base, sub, n);
       try {
         const s = shell.readShortcutLink(lnk);
-        if (String(s.target).toLowerCase() === exe && s.appUserModelId !== APP_ID &&
-            shell.writeShortcutLink(lnk, "update", { appUserModelId: APP_ID })) changed.push(lnk);
+        if (String(s.target).toLowerCase() === exe && s.appUserModelId !== APP_ID) shell.writeShortcutLink(lnk, "update", { appUserModelId: APP_ID });
       } catch {}
     }
   }
-  if (!changed.length) return;
-  // SHChangeNotify: "this shortcut changed" for each pin, then "associations changed".
-  const script =
-    "Add-Type -Namespace AbsDa -Name Shell -MemberDefinition '[DllImport(\"shell32.dll\", CharSet = CharSet.Unicode)] public static extern void SHChangeNotify(int e, uint f, string a, IntPtr b);';" +
-    changed.map((p) => `[AbsDa.Shell]::SHChangeNotify(0x2000, 5, ${psQuote(p)}, [IntPtr]::Zero);`).join("") +
-    "[AbsDa.Shell]::SHChangeNotify(0x08000000, 0, $null, [IntPtr]::Zero)";
-  try {
-    require("child_process").spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", psEncoded(script)],
-      { windowsHide: true, stdio: "ignore", detached: true }).unref();
-  } catch {}
 }
 function repointDesktopShortcut(oldExe, newExe) {
   if (oldExe === newExe) return;
@@ -2173,38 +2258,96 @@ function repointDesktopShortcut(oldExe, newExe) {
   } catch {}
 }
 
-// Start a program that outlives this app. The portable's launcher closes everything
-// the app started when it quits, so Windows (WMI) is asked to start it independently.
-const psQuote = (str) => "'" + String(str).replace(/'/g, "''") + "'";
-const psEncoded = (script) => Buffer.from(script, "utf16le").toString("base64");
-function launchIndependent(commandLine) {
-  const inner = "$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create" +
-    " -Arguments @{ CommandLine = " + psQuote(commandLine) + " }; exit [int]$r.ReturnValue";
-  // If WMI can't start it, start it directly (fine for the installed app).
-  const direct = () => require("child_process").spawn(commandLine, [],
-    { shell: true, detached: true, stdio: "ignore", windowsHide: true }).unref();
+// Start the program that finishes an update (see updateDir). It outlives this app (detached:
+// it isn't closed with it). Resolves true once it shows its sign of life — the marker file
+// with its process id — so we only close when it really runs; else the app would close and
+// never come back (a security program stopping the new version, say). No sign within `secs`:
+// false, and the job is taken back, so a late start changes nothing.
+function startUpdateHelper(exe, args, extraEnv, jobFile, secs) {
+  const marker = path.join(updateDir(), "updating");
+  try { fs.unlinkSync(marker); } catch {}
   return new Promise((resolve) => {
-    const p = require("child_process").spawn("powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", psEncoded(inner)],
-      { windowsHide: true, stdio: "ignore" });
-    const t = setTimeout(() => { direct(); resolve(); }, 15000);
-    p.on("exit", (code) => { clearTimeout(t); if (code !== 0) direct(); resolve(); });
-    p.on("error", () => { clearTimeout(t); direct(); resolve(); });
+    let timer = null, settled = false;
+    const finish = (ok, why) => {
+      if (settled) return;
+      settled = true;
+      clearInterval(timer);
+      if (!ok) { updateLog("update: " + why); try { fs.unlinkSync(jobFile); } catch {} }
+      resolve(ok);
+    };
+    const name = path.basename(exe);
+    let child;
+    try {
+      const env = { ...process.env, ...extraEnv };
+      if (!extraEnv.ELECTRON_RUN_AS_NODE) delete env.ELECTRON_RUN_AS_NODE;
+      child = require("child_process").spawn(exe, args,
+        { detached: true, stdio: "ignore", windowsHide: !!extraEnv.ELECTRON_RUN_AS_NODE, cwd: path.dirname(exe), env });
+    } catch (e) { finish(false, `couldn't start ${name}: ${e.message}`); return; }
+    child.on("error", (e) => finish(false, `couldn't start ${name}: ${e.message}`));
+    child.on("exit", (code) => { if (!fs.existsSync(marker)) finish(false, `${name} ended (${code}) before it started the update`); });
+    child.unref();
+    const t0 = Date.now();
+    timer = setInterval(() => {
+      if (fs.existsSync(marker)) finish(true);
+      else if (Date.now() - t0 > secs * 1000) finish(false, `${name} didn't start within ${secs} s`);
+    }, 200);
   });
+}
+// Start a program on its own (not closed with this app); resolves once Windows has started it.
+function startDetached(exe, args) {
+  return new Promise((resolve, reject) => {
+    const child = require("child_process").spawn(exe, args, { detached: true, stdio: "ignore", cwd: path.dirname(exe) });
+    child.once("error", reject);
+    child.once("spawn", () => { child.unref(); resolve(); });
+  });
+}
+// A note the folder update leaves with old files it couldn't put back (never removed by the app).
+const KEEP_NOTE = "KEEP - files of the old version.txt";
+// What an update left behind: abs-da-data\update (the unpacked copy can't remove itself: the
+// helper ran from it) and, for the portable, the .exe the new version was started from. Not
+// while an update is under way or its helper still runs.
+function tidyUpdateFiles() {
+  if (updateBusy) return;
+  const dir = updateDir();
+  try {
+    const pid = Number(fs.readFileSync(path.join(dir, "updating"), "utf8"));
+    if (pid && pidAlive(pid)) return;
+  } catch {}
+  let names = [];
+  try { names = ofs.readdirSync(dir); } catch {}
+  const keep = names.filter((n) => /^backup/i.test(n) && ofs.existsSync(path.join(dir, n, KEEP_NOTE)));
+  if (names.length && !keep.length) ofs.promises.rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 1000 }).catch(() => {});
+  else {
+    for (const n of names) {
+      if (!keep.includes(n)) ofs.promises.rm(path.join(dir, n), { recursive: true, force: true, maxRetries: 3, retryDelay: 1000 }).catch(() => {});
+    }
+  }
+  if (!names.length) { try { ofs.rmdirSync(dir); } catch {} }
+  if (appKind() === "portable") {
+    for (const n of [".abs-da-update.exe", ".abs-da-new.exe", ".abs-da-update.exe.download"]) {
+      const f = path.join(process.env.PORTABLE_EXECUTABLE_DIR, n);
+      if (f.toLowerCase() === startedAs.toLowerCase() || !fs.existsSync(f) || !fileFree(f)) continue;   // (this copy runs from it: next time)
+      try { fs.unlinkSync(f); updateLog(`tidy: removed ${n}`); } catch {}
+    }
+  }
 }
 
 async function installUpdate() {
   if (!latestRelease || !latestRelease.asset || updateBusy) return;
   updateBusy = true;
   const { asset, version } = latestRelease;
-  const portable = appKind() === "portable";
-  const dir = portable ? process.env.PORTABLE_EXECUTABLE_DIR : path.join(os.tmpdir(), "abs-da-update");
-  // Portable: download beside the app under a hidden name, then put it in place of the
-  // old .exe (see below). Installer: keep the release's own file name in Temp.
+  const kind = appKind();
+  const portable = kind === "portable";
+  // Portable: download next to the app under a hidden name (it must run from that folder to
+  // find abs-da-data). Folder: into abs-da-data\update. Installer: Temp, under its own name.
+  const dir = portable ? process.env.PORTABLE_EXECUTABLE_DIR : kind === "folder" ? updateDir() : path.join(os.tmpdir(), "abs-da-update");
   const target = portable ? path.join(dir, ".abs-da-update.exe") : path.join(dir, asset.name);
   const part = target + ".download";
   try {
     fs.mkdirSync(dir, { recursive: true });
+    fs.mkdirSync(updateDir(), { recursive: true });
+    try { fs.writeFileSync(updateLogFile(), ""); } catch {}   // (a fresh log for each update)
+    updateLog(`update: ${app.getVersion()} -> ${version} (${kind}), downloading ${asset.name}`);
     const sha = await downloadFile(asset.url, part, asset.size);
     if (asset.sha256 && sha !== asset.sha256) {
       try { fs.unlinkSync(part); } catch {}
@@ -2212,60 +2355,59 @@ async function installUpdate() {
     }
     try { fs.unlinkSync(target); } catch {}
     fs.renameSync(part, target);
+    updateLog(`update: downloaded, SHA-256 matches (${sha})`);
     sendUpdateToTitleBar(tr("update.installing"));
     config = { ...config, updatedFrom: app.getVersion() };
     writeJson(dataFile("config.json"), config);
 
     if (portable) {
-      // The new version takes the old file's place, so shortcuts, taskbar pins and
-      // "Start with Windows" keep working. Only the default versioned name
-      // ("ABS-DA-Portable-2.3.2.exe") becomes the plain "ABS-DA-Portable.exe" (once);
-      // a name you chose yourself is kept.
+      // The new .exe finishes the job itself (finishPortableUpdate): it takes the old file's
+      // place, so shortcuts, taskbar pins and "Start with Windows" keep working. Only the default
+      // versioned name ("ABS-DA-Portable-2.3.2.exe") becomes the plain "ABS-DA-Portable.exe"
+      // (once); a name you chose yourself is kept.
       const old = process.env.PORTABLE_EXECUTABLE_FILE;
       const final = /^ABS-DA-Portable-[\d.]+\.exe$/i.test(path.basename(old)) ? path.join(dir, "ABS-DA-Portable.exe") : old;
-      repointDesktopShortcut(old, final);
-      // A small hidden PowerShell waits for this app to close (Windows lets go of the
-      // old .exe), moves the new one into place and starts it.
-      const script =
-        `$old = ${psQuote(old)}; $new = ${psQuote(target)}; $final = ${psQuote(final)};` +
-        "$ok = $false;" +
-        "for ($i = 0; $i -lt 120; $i++) { try { Move-Item -LiteralPath $new -Destination $final -Force -ErrorAction Stop; $ok = $true; break } catch { Start-Sleep -Milliseconds 500 } };" +
-        "if ($ok -and ($old -ine $final)) { for ($i = 0; $i -lt 40; $i++) { try { if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Force -ErrorAction Stop }; break } catch { Start-Sleep -Milliseconds 500 } } };" +
-        "if ($ok) { Start-Process -FilePath $final } else { Start-Process -FilePath $old }";
-      await launchIndependent(
-        "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand " + psEncoded(script));
-    } else if (appKind() === "folder") {
-      // Folder version: a hidden PowerShell waits for this app to close, unpacks the new
-      // zip and copies it over this folder (only the app's own files; abs-da-data and
-      // anything else you keep there stay), then starts the app again.
+      const jobFile = path.join(updateDir(), "portable.json");
+      fs.writeFileSync(jobFile, JSON.stringify({ update: target, old, final, sha256: sha, from: app.getVersion(), to: version, pids: [process.pid, process.ppid] }));
+      updateLog(`update: starting the new version (${path.basename(target)} --finish-update)`);
+      // (up to 2 minutes: the portable first unpacks itself, and a virus scan may hold it up)
+      if (!(await startUpdateHelper(target, ["--finish-update"], {}, jobFile, 120))) throw new Error("the new version didn't start");
+    } else if (kind === "folder") {
+      // Unpack it here with our own code and check the program is in it (the zip holds the files
+      // directly, or inside one folder). Then the new copy's own program, run as plain Node with
+      // update-apply.js, waits for this app to close, puts the files in and starts it again.
       const unpacked = path.join(dir, "unpacked");
-      const script =
-        `$zip = ${psQuote(target)}; $tmp = ${psQuote(unpacked)}; $dest = ${psQuote(exeDir)}; $exe = ${psQuote(process.execPath)};` +
-        "$gone = $false;" +
-        "for ($i = 0; $i -lt 120; $i++) { if (-not (Get-Process | Where-Object { $_.Path -eq $exe })) { $gone = $true; break }; Start-Sleep -Milliseconds 500 };" +
-        "if (-not $gone) { exit };" +   // (the app never closed: leave its files alone)
-        "Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue;" +
-        "Expand-Archive -LiteralPath $zip -DestinationPath $tmp -Force;" +
-        // The zip may hold the files directly or inside one folder.
-        "$src = $tmp; $top = @(Get-ChildItem -LiteralPath $tmp);" +
-        "if ($top.Count -eq 1 -and $top[0].PSIsContainer) { $src = $top[0].FullName };" +
-        "if (Test-Path -LiteralPath (Join-Path $src " + psQuote(exeName) + ")) {" +
-        " robocopy $src $dest /E /R:30 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null };" +
-        "Start-Process -FilePath $exe;" +
-        "Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue;" +
-        "Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue";
-      await launchIndependent(
-        "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand " + psEncoded(script));
+      await ofs.promises.rm(unpacked, { recursive: true, force: true });
+      const count = await require("./unzip").unzip(target, unpacked);
+      const top = ofs.readdirSync(unpacked, { withFileTypes: true });
+      const src = top.length === 1 && top[0].isDirectory() ? path.join(unpacked, top[0].name) : unpacked;
+      if (!ofs.existsSync(path.join(src, exeName)) || !ofs.existsSync(path.join(src, "resources", "app.asar"))) throw new Error("no program in the zip");
+      try { fs.unlinkSync(target); } catch {}
+      updateLog(`update: unpacked ${count} files`);
+      const script = path.join(dir, "apply.js"), jobFile = path.join(dir, "job.json");
+      fs.writeFileSync(script, fs.readFileSync(path.join(__dirname, "update-apply.js")));
+      fs.writeFileSync(jobFile, JSON.stringify({
+        src, dest: exeDir, exe: process.execPath, pid: process.pid, data: path.basename(app.getPath("userData")),
+        backup: path.join(dir, `backup-${Date.now()}`), keepNote: KEEP_NOTE, marker: path.join(dir, "updating"),
+        log: updateLogFile(), restart: true, args: [], from: app.getVersion(), to: version,
+      }));
+      updateLog("update: starting the new version's helper");
+      if (!(await startUpdateHelper(path.join(src, exeName), [script, jobFile], { ELECTRON_RUN_AS_NODE: "1" }, jobFile, 30))) throw new Error("the update helper didn't start");
     } else {
       // Silent install of the new Setup; it starts the app again when done.
-      await launchIndependent(`"${target}" /S --updated --force-run`);
+      await startDetached(target, ["/S", "--updated", "--force-run"]);
     }
+    updateLog("update: handed over, closing");
     isQuitting = true;
     setTimeout(() => app.quit(), 300);
   } catch (err) {
     updateBusy = false;
+    updateLog("update failed: " + ((err && err.message) || err) + "; nothing was changed");
     try { fs.unlinkSync(part); } catch {}
-    if (config.tvResume) { config = { ...config, tvResume: false }; writeJson(dataFile("config.json"), config); }
+    if (portable) { try { fs.unlinkSync(target); } catch {} }   // (if the new one still runs, the next start removes it)
+    config = { ...config, updatedFrom: null };
+    if (config.tvResume) config = { ...config, tvResume: false };
+    writeJson(dataFile("config.json"), config);
     sendUpdateToTitleBar();
     const verify = err && err.verify;
     const { response } = await showDialog({
@@ -2337,11 +2479,21 @@ function startUpdateChecks() {
     const from = config.updatedFrom;
     config = { ...config, updatedFrom: null };
     writeJson(dataFile("config.json"), config);
-    if (Notification.isSupported()) {
+    updateLog(`start: now version ${app.getVersion()} (updated from ${from})`);
+    if (Notification.isSupported() && !process.env.ABSDA_TEST_OFFSCREEN) {
       new Notification({ title: "ABS Desktop App", body: tr("update.done", { version: app.getVersion(), from }), icon: ICON }).show();
     }
     if (appKind() === "installed" || appKind() === "folder") {
       try { fs.rmSync(path.join(os.tmpdir(), "abs-da-update"), { recursive: true, force: true }); } catch {}
+    }
+  } else if (config.updatedFrom) {
+    // Still the version the update started from: it didn't go in (the old version was kept or
+    // put back, and started again). Say so once; abs-da-data\update-log.txt tells why.
+    config = { ...config, updatedFrom: null };
+    writeJson(dataFile("config.json"), config);
+    updateLog(`start: still version ${app.getVersion()}, the update didn't go in`);
+    if (Notification.isSupported() && !process.env.ABSDA_TEST_OFFSCREEN) {
+      new Notification({ title: tr("update.installFailed"), body: tr("update.installFailedMsg"), icon: ICON }).show();
     }
   }
   setTimeout(() => { if (autoUpdateCheck()) checkForUpdates(false); }, 10000);
@@ -3141,6 +3293,9 @@ app.whenReady().then(() => {
   fixPinnedShortcuts();   // before the window opens, so the taskbar can group it with its pin
   createWindow();
   createTray();
+  // A portable update just finished (finishPortableUpdate): the desktop shortcut follows a renamed .exe.
+  if (portableUpdateJob) repointDesktopShortcut(portableUpdateJob.old, portableUpdateJob.final);
+  setTimeout(tidyUpdateFiles, 20000);
   startUpdateChecks();
 });
 

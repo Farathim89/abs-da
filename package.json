@@ -1,7 +1,7 @@
 {
   "name": "abs-da",
   "productName": "ABS Desktop App",
-  "version": "2.5.29",
+  "version": "2.5.30",
   "description": "ABS-DA: an unofficial Windows desktop app for Audiobookshelf — player, e-book reader and admin tools",
   "main": "main.js",
   "scripts": {
@@ -57,6 +57,8 @@
       "offline.html",
       "offline-button.js",
       "offline.js",
+      "unzip.js",
+      "update-apply.js",
       "build/icon.ico",
       "LICENSE"
     ],
